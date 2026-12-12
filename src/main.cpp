@@ -1,10 +1,15 @@
 // Automatic bathroom extractor
 //
 // Wakes from deep sleep periodically, checks light and humidity.
-// Fan starts when: light is on AND humidity rose by RISE_TRIGGER_RH within the window.
-// Fan stops when:  humidity <= (humidity before the rise) + STOP_MARGIN_RH (after MIN_RUN),
-//                  or MAX_RUN elapsed, or the light has been off for DARK_STOP_MS, or battery too low.
+// Fan starts when: light is on AND (humidity rose by RISE_TRIGGER_RH within the window
+//                  OR humidity >= ABS_TRIGGER_RH).
+// Fan stops when:  humidity <= min(humidity before the rise + STOP_MARGIN_RH, STOP_MAX_RH) (after MIN_RUN),
+//                  or MAX_RUN elapsed, or the light has been off for DARK_STOP_MS, or battery too low
+//                  (BATT_RUN_LOW_COUNT readings in a row below BATT_RUN_CUTOFF_V).
 // The ESP stays awake (WiFi off) while the fan runs: GPIOs are not held during deep sleep.
+//
+// Built-in LED (D4): solid while the fan runs. Battery low: blinks while the fan runs, and flashes
+//                  briefly on every wake-up when idle (the LED is off during deep sleep).
 //
 // Wiring: see WIRING.md / wiring.html. D0 (GPIO16) MUST be wired to RST for deep sleep wake-up.
 
@@ -17,6 +22,7 @@ constexpr uint8_t PIN_FAN        = D1;  // GPIO5  -> 1k -> 2N2222 base (HIGH = f
 constexpr uint8_t PIN_LIGHT      = D5;  // GPIO14 <- LDR / 100k divider (HIGH = light)
 constexpr uint8_t PIN_SENSOR_PWR = D6;  // GPIO12 -> powers the LDR (and the DHT22 if not on 3V3)
 constexpr uint8_t PIN_DHT        = D2;  // GPIO4  -> DHT22 data (existing soldered board)
+constexpr uint8_t PIN_LED        = LED_BUILTIN;  // D4 / GPIO2, on-board blue LED (LOW = LED on)
 // A0 <- battery through the existing 2-resistor divider (board also has 220k/100k)
 
 // ---------------------------------------------------------------- Settings
@@ -28,7 +34,11 @@ constexpr uint32_t SLEEP_LOW_BATT_S = 3600;  // battery empty: check again every
 
 constexpr uint8_t  RISE_WINDOW      = 10;    // samples kept (10 x 30 s = 5 min)
 constexpr float    RISE_TRIGGER_RH  = 5.0f;  // %RH rise within the window -> start
-constexpr float    STOP_MARGIN_RH   = 10.0f; // stop when RH <= start RH + margin
+// RH at or above this -> start, whatever the rise (room nearly saturated).
+// Don't set it at or below the room's normal humidity: the fan would start on every light-on.
+constexpr float    ABS_TRIGGER_RH   = 95.0f;
+constexpr float    STOP_MARGIN_RH   = 10.0f; // stop when RH <= start RH + margin...
+constexpr float    STOP_MAX_RH      = 75.0f; // ...capped at this, so a humid baseline still gets a real run
 
 constexpr uint32_t MIN_RUN_MS            = 5UL * 60 * 1000;
 constexpr uint32_t MAX_RUN_MS            = 45UL * 60 * 1000;
@@ -38,7 +48,14 @@ constexpr uint32_t COOLDOWN_AFTER_RUN_S     = 10UL * 60; // avoids restart on th
 constexpr uint32_t COOLDOWN_AFTER_TIMEOUT_S = 30UL * 60;
 
 constexpr float    BATT_LOW_V       = 3.40f; // below: fan is not started
-constexpr float    BATT_CUTOFF_V    = 3.20f; // below: fan stops, long sleep
+constexpr float    BATT_CUTOFF_V    = 3.20f; // fan off: below this -> long sleep
+// Fan on: the cell sags ~0.1-0.3 V under the ~0.6 A load and the boost adds ADC noise,
+// so use a lower threshold and require several low readings in a row (1 reading every 10 s).
+constexpr float    BATT_RUN_CUTOFF_V  = 3.00f;
+constexpr uint8_t  BATT_RUN_LOW_COUNT = 3;
+// LED "battery low" warning. Fan off: below BATT_LOW_V (the fan won't start any more).
+// Fan on: below BATT_RUN_LOW_V under load (~BATT_LOW_V at rest once the sag is added).
+constexpr float    BATT_RUN_LOW_V   = 3.20f;
 // Battery V = ADC/1024 * BATT_FULL_SCALE_V + BATT_OFFSET_V.
 // Starting values taken from the old ESPHome config (multiply: 6.6, offset: 0.1).
 // Calibrate: measure the battery with a multimeter and adjust these values.
@@ -50,6 +67,9 @@ constexpr uint32_t LIGHT_SETTLE_MS  = 5;
 // false: DHT22 VCC wired to D6, powered only while awake -> needs DHT_WARMUP_MS after power-up.
 constexpr bool     DHT_ALWAYS_POWERED = true;
 constexpr uint32_t DHT_WARMUP_MS    = 2000;  // DHT22 needs ~2 s after power-up
+
+constexpr uint32_t LED_BLINK_MS     = 500;   // fan on + battery low: 500 ms on / 500 ms off
+constexpr uint32_t LED_FLASH_MS     = 60;    // fan off + battery low: min. flash length per wake-up
 
 // ---------------------------------------------------------------- Logging
 #ifdef DEBUG_LOG
@@ -74,6 +94,8 @@ static_assert(sizeof(RtcState) % 4 == 0, "RTC memory is accessed in 32-bit words
 
 static RtcState state;
 static DHT dht(PIN_DHT, DHT22);
+static bool     ledFlash = false;   // low-battery flash on this wake-up
+static uint32_t ledFlashStart = 0;  // millis() when it started
 
 static uint32_t crc32(const uint8_t* data, size_t len) {
   uint32_t crc = 0xFFFFFFFF;
@@ -158,8 +180,24 @@ static float readHumidity() {
   return rh;
 }
 
+static void led(bool on) { digitalWrite(PIN_LED, on ? LOW : HIGH); }  // built-in LED is active LOW
+
+// Waits ms milliseconds. LED solid on, or blinking when the battery is low.
+static void waitWithLed(uint32_t ms, bool battLow) {
+  const uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    led(!battLow || ((millis() / LED_BLINK_MS) % 2 == 0));
+    delay(20);
+  }
+}
+
 [[noreturn]] static void goToSleep(uint32_t seconds) {
   digitalWrite(PIN_FAN, LOW);
+  if (ledFlash) {  // make the low-battery flash long enough to be seen
+    const uint32_t lit = millis() - ledFlashStart;
+    if (lit < LED_FLASH_MS) delay(LED_FLASH_MS - lit);
+  }
+  led(false);
   sensorsPower(false);
   state.lastSleepS = seconds;
   saveState();
@@ -175,23 +213,33 @@ static float readHumidity() {
 enum class StopReason { Humidity, Timeout, Dark, LowBattery };
 
 static StopReason runFan(float startRh) {
-  const float stopRh = startRh + STOP_MARGIN_RH;
+  const float stopRh = min(startRh + STOP_MARGIN_RH, STOP_MAX_RH);
   const uint32_t t0 = millis();
   uint32_t darkSince = 0;
   bool dark = false;
+  uint8_t battLowCount = 0;
+  bool battLow = false;
   StopReason reason;
 
   digitalWrite(PIN_FAN, HIGH);
+  led(true);
   LOG("Fan ON  (start %.1f%%, stop at <= %.1f%%)\n", startRh, stopRh);
 
   for (;;) {
-    delay(RUN_CHECK_INTERVAL_MS);
+    waitWithLed(RUN_CHECK_INTERVAL_MS, battLow);
     const uint32_t elapsed = millis() - t0;
 
     if (elapsed >= MAX_RUN_MS) { reason = StopReason::Timeout; break; }
 
     const float vbat = readBatteryV();
-    if (vbat < BATT_CUTOFF_V) { reason = StopReason::LowBattery; break; }
+    battLow = vbat < BATT_RUN_LOW_V;
+    if (vbat < BATT_RUN_CUTOFF_V) {
+      battLowCount++;
+      LOG("  battery low under load: %.2fV (%u/%u)\n", vbat, battLowCount, BATT_RUN_LOW_COUNT);
+      if (battLowCount >= BATT_RUN_LOW_COUNT) { reason = StopReason::LowBattery; break; }
+    } else {
+      battLowCount = 0;
+    }
 
     // Light off continuously for DARK_STOP_MS -> stop. Light back on resets the timer.
     if (isLightOn()) {
@@ -215,6 +263,7 @@ static StopReason runFan(float startRh) {
   }
 
   digitalWrite(PIN_FAN, LOW);
+  led(false);
   LOG("Fan OFF (%s) after %u s\n",
       reason == StopReason::Humidity ? "humidity" :
       reason == StopReason::Timeout  ? "max runtime" :
@@ -228,6 +277,8 @@ void setup() {
   pinMode(PIN_FAN, OUTPUT);
   digitalWrite(PIN_FAN, LOW);
   pinMode(PIN_LIGHT, INPUT);
+  pinMode(PIN_LED, OUTPUT);
+  led(false);
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF);
@@ -245,6 +296,11 @@ void setup() {
 
   const float vbat = readBatteryV();
   LOG("Battery %.2f V, cooldown %u s\n", vbat, state.cooldownS);
+  if (vbat < BATT_LOW_V) {  // flash: on now, off in goToSleep(). The fan can't start at this voltage.
+    led(true);
+    ledFlash = true;
+    ledFlashStart = millis();
+  }
   if (vbat < BATT_CUTOFF_V) {
     historyClear();
     goToSleep(SLEEP_LOW_BATT_S);
@@ -271,13 +327,14 @@ void setup() {
   const float rise = isnan(baseline) ? 0.0f : rh - baseline;
   LOG("Light on, RH %.1f%%, baseline %.1f%%, rise %.1f\n", rh, baseline, rise);
 
-  if (rise >= RISE_TRIGGER_RH) {
+  if (rise >= RISE_TRIGGER_RH || rh >= ABS_TRIGGER_RH) {
     if (state.cooldownS > 0) {
-      LOG("Rise detected but in cooldown\n");
+      LOG("Start condition met but in cooldown\n");
     } else if (vbat < BATT_LOW_V) {
-      LOG("Rise detected but battery too low\n");
+      LOG("Start condition met but battery too low\n");
     } else {
-      const StopReason reason = runFan(baseline);
+      // No history yet (first reading, absolute trigger): use the current reading as start humidity.
+      const StopReason reason = runFan(isnan(baseline) ? rh : baseline);
       historyClear();
       if (reason == StopReason::LowBattery) goToSleep(SLEEP_LOW_BATT_S);
       state.cooldownS = reason == StopReason::Timeout ? COOLDOWN_AFTER_TIMEOUT_S

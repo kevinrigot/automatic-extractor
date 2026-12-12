@@ -4,7 +4,7 @@
 > (https://github.com/kevinrigot/esphome_devices — `humidity-sensor`).
 > Already on that board, keep as is: DHT22 on **D2** with VCC on **3V3** and its pull-up,
 > the 2-resistor battery divider on **A0**, the **D0–RST** jumper, battery → switch → **5V**.
-> To add: the fan switch on **D1** and the light sensor on **D6 / D5**.
+> To add: the fan switch on **D1** and the light sensor on **D6 / D5**. The status LED is the D1 mini's built-in LED.
 
 ## Parts
 
@@ -94,7 +94,18 @@ D1 LOW / boot / deep sleep → R2 keeps Q2 off → R3 pulls gate to RAIL → fan
   If that's a problem, change R6: a higher value makes it more sensitive (triggers in dimmer light).
 - Powered from D6, so it draws nothing during deep sleep.
 
-### 4. DHT22 (existing, from the old board)
+### 4. Status LED (built-in, nothing to wire)
+
+The blue LED on the D1 mini (D4 / GPIO2, lit when the pin is LOW) is used as status LED.
+The board sits in a closed box: leave a small window or a light pipe above it so the LED can be seen.
+
+- **Solid** while the fan runs.
+- **Blinking** (1 s period) while the fan runs and the battery is low under load (< 3.20 V).
+- **Short flash** on each wake-up (every 30–60 s, or every hour once empty) when the fan is off and the battery
+  is below 3.40 V, i.e. the fan won't start any more: time to charge.
+- Off during deep sleep, so it costs nothing on standby.
+
+### 5. DHT22 (existing, from the old board)
 
 ```
  3V3 ──────────┬────────────────────── DHT22 pin 1 (VCC)
@@ -123,8 +134,10 @@ and set `DHT_ALWAYS_POWERED = false` to cut that.
 | 3V3 | – | DHT22 VCC + pull-up (old board) |
 | D5 | 14 | LDR, R6 100k → GND |
 | D6 | 12 | LDR (sensor power) |
+| D4 | 2 | Built-in LED only (status), nothing wired |
 
-D3, D4, D8 are deliberately unused: they affect boot. D7 is free.
+D3 and D8 are deliberately unused: they affect boot. D4 also affects boot (it must be HIGH at reset):
+only the built-in LED, which keeps it HIGH, is on it. D7 is free.
 
 ## Behaviour (firmware `src/main.cpp`)
 
@@ -134,14 +147,17 @@ WiFi is never used: it's turned off at boot, and every wake from deep sleep keep
 2. **Battery** < 3.20 V → sleep 1 h (protects the cell; the DW01 would only cut at ~2.4 V).
 3. **Light off** → history cleared, sleep 60 s. The DHT22 is not even read (~0.2 s awake).
 4. **Light on** → read humidity, store it in a 5-minute history kept in RTC memory.
-5. **Start** when humidity is ≥ 5 %RH above the lowest value of the last 5 min
+5. **Start** when humidity is ≥ 5 %RH above the lowest value of the last 5 min, or ≥ 95 %RH
    (and battery ≥ 3.40 V, not in cooldown). That lowest value = "start humidity".
 6. **While running**, the ESP stays awake with WiFi off and checks every 10 s. It stops when:
-   - humidity ≤ start humidity + 10 %RH (after at least 5 min), or
+   - humidity ≤ start humidity + 10 %RH, capped at 75 %RH (after at least 5 min), or
    - 45 min elapsed, or
-   - battery < 3.20 V.
+   - the light has been off for 10 min, or
+   - battery < 3.00 V for 3 readings in a row (the cell sags under the fan's load).
 7. **Cooldown**: no restart for 10 min after a normal stop, or 30 min after a timeout.
-8. **Light switched off during a run**: nothing changes, the fan keeps going until humidity is down.
+8. **Light switched off during a run**: the fan keeps going until humidity is down, for at most 10 more min.
+9. **Built-in LED (D4)**: solid while the fan runs, blinking if the battery gets low during the run (< 3.20 V under load),
+   short flash on every wake-up while the battery is below 3.40 V.
 
 All values are constants at the top of `main.cpp`.
 
