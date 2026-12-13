@@ -67,6 +67,7 @@ constexpr uint32_t LIGHT_SETTLE_MS  = 5;
 // false: DHT22 VCC wired to D6, powered only while awake -> needs DHT_WARMUP_MS after power-up.
 constexpr bool     DHT_ALWAYS_POWERED = true;
 constexpr uint32_t DHT_WARMUP_MS    = 2000;  // DHT22 needs ~2 s after power-up
+constexpr uint32_t DHT_INTERVAL_MS  = 2100;  // DHT22: min. time between two reads
 
 constexpr uint32_t LED_BLINK_MS     = 500;   // fan on + battery low: 500 ms on / 500 ms off
 constexpr uint32_t LED_FLASH_MS     = 60;    // fan off + battery low: min. flash length per wake-up
@@ -174,7 +175,7 @@ static bool isLightOn() {
 static float readHumidity() {
   float rh = dht.readHumidity(true);
   if (isnan(rh)) {
-    delay(2100);
+    delay(DHT_INTERVAL_MS);
     rh = dht.readHumidity(true);
   }
   return rh;
@@ -316,6 +317,16 @@ void setup() {
 
   if (!DHT_ALWAYS_POWERED) delay(DHT_WARMUP_MS);
   dht.begin();
+  // The DHT22 answers a read with the result of the PREVIOUS measurement, then starts a new one.
+  // It isn't read in the dark, so on the first reading after the light comes on that value can be
+  // hours old (often from the end of the last shower). Used as is, it gave a false baseline (fan
+  // started on the next reading) or a false high reading (absolute trigger). Read twice instead:
+  // the first read only starts a fresh measurement.
+  if (state.count == 0) {
+    const float stale = readHumidity();
+    LOG("DHT22 stale value %.1f%% discarded\n", stale);
+    delay(DHT_INTERVAL_MS);
+  }
   const float rh = readHumidity();
   if (isnan(rh)) {
     LOG("DHT22 read failed\n");

@@ -70,6 +70,9 @@ about **5 minutes**. The fan starts when **all** of these are true:
 
 Notes:
 
+- The DHT22 always answers with the result of its *previous* measurement. On the first wake-up with the light on,
+  that value dates from the last time it was read (possibly hours ago), so the firmware reads it twice, 2 s
+  apart, and drops the first value. This keeps the board awake ~2 s longer once per light-on.
 - The first reading after the light comes on only sets the baseline. A start therefore needs at least two
   readings, i.e. the light has to be on for at least ~30 s.
 - The window slides. A slow humidity change spread over more than ~5 min (weather, an open window) does not

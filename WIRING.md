@@ -146,7 +146,8 @@ WiFi is never used: it's turned off at boot, and every wake from deep sleep keep
 1. **Wake from deep sleep** (timer, D0 → RST): every 60 s when dark, every 30 s when the light is on.
 2. **Battery** < 3.20 V → sleep 1 h (protects the cell; the DW01 would only cut at ~2.4 V).
 3. **Light off** → history cleared, sleep 60 s. The DHT22 is not even read (~0.2 s awake).
-4. **Light on** → read humidity, store it in a 5-minute history kept in RTC memory.
+4. **Light on** → read humidity (on the first light-on wake-up it is read twice, 2 s apart: the DHT22 returns
+   its previous measurement, which could be hours old), store it in a 5-minute history kept in RTC memory.
 5. **Start** when humidity is ≥ 5 %RH above the lowest value of the last 5 min, or ≥ 95 %RH
    (and battery ≥ 3.40 V, not in cooldown). That lowest value = "start humidity".
 6. **While running**, the ESP stays awake with WiFi off and checks every 10 s. It stops when:
