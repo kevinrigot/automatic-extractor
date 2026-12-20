@@ -81,6 +81,7 @@ svg.focusing .w.hl { stroke-width: 4.5; }
 .n-d1, .n-base, .n-gate { --c: var(--ctl); }
 .n-light, .n-spwr { --c: var(--wake); } .n-rst { --c: var(--muted); }
 .n-dhtv, .n-dhtd { --c: var(--dht); } .n-a0 { --c: var(--adc); }
+.n-led, .n-leda { --c: var(--v33); }
 
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
 .card { background: var(--sheet); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; min-width: 0; }
@@ -104,7 +105,7 @@ td.mono { white-space: nowrap; font-variant-numeric: tabular-nums; }
     <div class="eyebrow">ESP8266 · 18650 · 12 V fan</div>
     <h1>Bathroom Extractor Wiring</h1>
     <p>Full schematic of the automatic extractor. Labels with the same name (<b>RAIL</b>, <b>GND</b>, <b>D6</b>, <b>D2</b>, <b>A0</b>) are connected together. Tap a colour below, or a wire, to highlight one circuit.</p>
-    <p>Reuses the soldered board of the old ESPHome humidity sensor: <b>DHT22</b> (3V3 / D2, with its pull-up), the <b>A0 battery divider</b> and the <b>D0–RST</b> wire are already there (marked “old board”). New: fan switch, boost, fan and light sensor. The built-in LED (D4) is used as status LED.</p>
+    <p>Reuses the soldered board of the old ESPHome humidity sensor: <b>DHT22</b> (3V3 / D2, with its pull-up), the <b>A0 battery divider</b> and the <b>D0–RST</b> wire are already there (marked “old board”). New: fan switch, boost, fan, light sensor and status LED.</p>
   </header>
 
   <div class="legend" id="legend">
@@ -117,6 +118,7 @@ td.mono { white-space: nowrap; font-variant-numeric: tabular-nums; }
     <button class="chip" style="--c:var(--wake)" data-nets="light spwr" aria-pressed="false">Light sensor &amp; its power (D6)</button>
     <button class="chip" style="--c:var(--muted)" data-nets="rst" aria-pressed="false">Wake wire D0–RST</button>
     <button class="chip" style="--c:var(--dht)" data-nets="dhtv dhtd" aria-pressed="false">DHT22 (3V3 · D2)</button>
+    <button class="chip" style="--c:var(--v33)" data-nets="led leda" aria-pressed="false">Status LED (D7)</button>
     <button class="chip" style="--c:var(--adc)" data-nets="a0" aria-pressed="false">Battery measurement</button>
   </div>
 
@@ -149,7 +151,7 @@ td.mono { white-space: nowrap; font-variant-numeric: tabular-nums; }
         <li><b>Fan:</b> D1 HIGH → Q2 conducts → Q1 gate pulled to 0 V → boost powered. R2 and R3 keep everything off at boot and in deep sleep.</li>
         <li><b>Light:</b> D6 powers the LDR while measuring. Light on → LDR resistance drops → D5 HIGH. Dark → R6 pulls D5 LOW.</li>
         <li><b>Wake-up:</b> D0 is wired to RST. The deep-sleep timer pulls it LOW every 60 s (dark) or 30 s (light on).</li>
-        <li><b>Built-in LED (D4):</b> solid while the fan runs, blinking if the battery gets low during a run, short flash on each wake-up when the battery is below 3.40 V.</li>
+        <li><b>LED (D7):</b> fan running: solid, slow blink if the light is off, fast blink if the battery is low. Fan off, light on: 2 flashes = cooldown, 3 = battery low, 1 long = battery too low, 5 fast = sensor error.</li>
         <li><b>Light threshold:</b> the LDR needs &lt; ~33 kΩ with the lamp on and &gt; ~300 kΩ in the dark. In between, the reading is not guaranteed.</li>
       </ul>
     </section>
@@ -170,7 +172,7 @@ td.mono { white-space: nowrap; font-variant-numeric: tabular-nums; }
           <tr><td class="mono">D2</td><td class="mono">4</td><td><span class="sw" style="background:var(--dht)"></span>DHT22 DATA + pull-up (old board)</td></tr>
           <tr><td class="mono">D5</td><td class="mono">14</td><td><span class="sw" style="background:var(--wake)"></span>LDR, R6 100k → GND (HIGH = light on)</td></tr>
           <tr><td class="mono">D6</td><td class="mono">12</td><td><span class="sw" style="background:var(--wake)"></span>LDR power (only while measuring)</td></tr>
-          <tr><td class="mono">D4</td><td class="mono">2</td><td><span class="sw" style="background:var(--muted)"></span>Built-in LED only (status), nothing wired</td></tr>
+          <tr><td class="mono">D7</td><td class="mono">13</td><td><span class="sw" style="background:var(--v33)"></span>R7 470 Ω → LED1 → GND (HIGH = LED on)</td></tr>
           <tr><td class="mono">3V3</td><td class="mono">–</td><td><span class="sw" style="background:var(--dht)"></span>DHT22 VCC + pull-up (old board)</td></tr>
         </tbody>
       </table>
@@ -185,6 +187,7 @@ td.mono { white-space: nowrap; font-variant-numeric: tabular-nums; }
           <tr><td class="mono">R1 · R2 · R3</td><td>1 kΩ · 47 kΩ · 10 kΩ</td></tr>
           <tr><td class="mono">R4 · R5a/b</td><td>DHT pull-up · battery divider (both already on the old board)</td></tr>
           <tr><td class="mono">R6</td><td>100 kΩ (D5 pull-down for the LDR)</td></tr>
+          <tr><td class="mono">R7 · LED1</td><td>470 Ω · any 3/5 mm LED (status: fan on / battery low)</td></tr>
           <tr><td class="mono">C1 · C2</td><td>470 µF · 100 µF (10 V electrolytic)</td></tr>
           <tr><td class="mono">LDR</td><td>Photoresistor (e.g. GL5528)</td></tr>
           <tr><td class="mono">SW1</td><td>Power switch, rated ≥ 1 A</td></tr>
@@ -346,8 +349,8 @@ td.mono { white-space: nowrap; font-variant-numeric: tabular-nums; }
   text(740, 238, "Wemos D1 mini", "title", "middle");
   el("rect", { x: 715, y: 630, width: 50, height: 10, rx: 3, class: "block" }, LP);
   text(740, 660, "USB: flash only with SW1 OFF", "s", "middle");
-  const left = [["RST", "", 1], ["A0", "ADC", 1], ["D0", "GPIO16", 1], ["D5", "GPIO14", 1], ["D6", "GPIO12", 1], ["D7", "GPIO13", 0], ["D8", "GPIO15", 0], ["3V3", "", 1]];
-  const right = [["TX", "", 0], ["RX", "", 0], ["D1", "GPIO5", 1], ["D2", "GPIO4", 1], ["D3", "GPIO0", 0], ["D4", "GPIO2", 1], ["G", "", 1], ["5V", "", 1]];
+  const left = [["RST", "", 1], ["A0", "ADC", 1], ["D0", "GPIO16", 1], ["D5", "GPIO14", 1], ["D6", "GPIO12", 1], ["D7", "GPIO13", 1], ["D8", "GPIO15", 0], ["3V3", "", 1]];
+  const right = [["TX", "", 0], ["RX", "", 0], ["D1", "GPIO5", 1], ["D2", "GPIO4", 1], ["D3", "GPIO0", 0], ["D4", "GPIO2", 0], ["G", "", 1], ["5V", "", 1]];
   left.forEach(([n, g, u], i) => {
     pinMark(BX1, PY[i], u);
     const t = text(BX1 + 12, PY[i] + 4, n, u ? "b" : "off");
@@ -400,7 +403,18 @@ td.mono { white-space: nowrap; font-variant-numeric: tabular-nums; }
   tag(350, 520, "gnd", "GND", "down");
   text(380, 445, "HIGH = light on", "s");
 
-  text(856, 514, "built-in LED (status)", "s");
+  // status LED: D7 - R7 - LED1 - GND
+  wire("led", [[BX1, 510], [610, 510]]);
+  res(610, 510, 550, 510, null);
+  text(562, 540, "R7 470Ω", "b");
+  wire("leda", [[550, 510], [520, 510]]);
+  diode(520, 510, 562, ["LED1"], "left");
+  for (const d of [-6, 6]) { // light arrows pointing out
+    const sx = 532, sy = 536 + d;
+    line(sx, sy, sx + 16, sy - 12, "sym");
+    el("polygon", { points: `${sx + 16},${sy - 12} ${sx + 9},${sy - 11} ${sx + 13},${sy - 6}`, class: "solid" }, LP);
+  }
+  tag(520, 562, "gnd", "GND", "down");
 
 
   // --- DHT22 ---------------------------------------------------------------

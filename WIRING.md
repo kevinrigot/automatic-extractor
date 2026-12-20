@@ -4,7 +4,7 @@
 > (https://github.com/kevinrigot/esphome_devices — `humidity-sensor`).
 > Already on that board, keep as is: DHT22 on **D2** with VCC on **3V3** and its pull-up,
 > the 2-resistor battery divider on **A0**, the **D0–RST** jumper, battery → switch → **5V**.
-> To add: the fan switch on **D1** and the light sensor on **D6 / D5**. The status LED is the D1 mini's built-in LED.
+> To add: the fan switch on **D1**, the light sensor on **D6 / D5** and the status LED on **D7**.
 
 ## Parts
 
@@ -28,6 +28,8 @@
 | DHT | DHT22 / AM2302 | |
 | LDR | Photoresistor (e.g. GL5528) | Light detection, D6 → D5 |
 | R6 | 100 kΩ | D5 pull-down (makes D5 LOW in the dark) |
+| LED1 | 3 mm / 5 mm LED, any colour | Status: fan on / battery low |
+| R7 | 470 Ω | LED current limit (~2–3 mA, only while the ESP is awake) |
 
 ## Wiring
 
@@ -94,16 +96,18 @@ D1 LOW / boot / deep sleep → R2 keeps Q2 off → R3 pulls gate to RAIL → fan
   If that's a problem, change R6: a higher value makes it more sensitive (triggers in dimmer light).
 - Powered from D6, so it draws nothing during deep sleep.
 
-### 4. Status LED (built-in, nothing to wire)
+### 4. Status LED
 
-The blue LED on the D1 mini (D4 / GPIO2, lit when the pin is LOW) is used as status LED.
-The board sits in a closed box: leave a small window or a light pipe above it so the LED can be seen.
+```
+ D7 (GPIO13) ── R7 470Ω ─▶|── GND      LED1: long leg (anode) towards R7, short leg (cathode) to GND
+```
 
-- **Solid** while the fan runs.
-- **Blinking** (1 s period) while the fan runs and the battery is low under load (< 3.20 V).
-- **Short flash** on each wake-up (every 30–60 s, or every hour once empty) when the fan is off and the battery
-  is below 3.40 V, i.e. the fan won't start any more: time to charge.
-- Off during deep sleep, so it costs nothing on standby.
+Mount the LED in the box wall so it can be seen from outside.
+
+- **Fan running:** solid; slow blink when the light is off; fast blink when the battery is low under load.
+- **Fan off**, a code on each wake-up with the light on: 2 flashes = cooldown, 3 = battery low,
+  1 long = battery too low, 5 fast = sensor error.
+- Off during deep sleep, so it costs nothing on standby. See the README "Status LED" section for details.
 
 ### 5. DHT22 (existing, from the old board)
 
@@ -134,10 +138,9 @@ and set `DHT_ALWAYS_POWERED = false` to cut that.
 | 3V3 | – | DHT22 VCC + pull-up (old board) |
 | D5 | 14 | LDR, R6 100k → GND |
 | D6 | 12 | LDR (sensor power) |
-| D4 | 2 | Built-in LED only (status), nothing wired |
+| D7 | 13 | R7 470 Ω → LED1 → GND |
 
-D3 and D8 are deliberately unused: they affect boot. D4 also affects boot (it must be HIGH at reset):
-only the built-in LED, which keeps it HIGH, is on it. D7 is free.
+D3, D4, D8 are deliberately unused: they affect boot.
 
 ## Behaviour (firmware `src/main.cpp`)
 
@@ -148,8 +151,8 @@ WiFi is never used: it's turned off at boot, and every wake from deep sleep keep
 3. **Light off** → history cleared, sleep 60 s. The DHT22 is not even read (~0.2 s awake).
 4. **Light on** → read humidity (on the first light-on wake-up it is read twice, 2 s apart: the DHT22 returns
    its previous measurement, which could be hours old), store it in a 5-minute history kept in RTC memory.
-5. **Start** when humidity is ≥ 5 %RH above the lowest value of the last 5 min, or ≥ 95 %RH
-   (and battery ≥ 3.40 V, not in cooldown). That lowest value = "start humidity".
+5. **Start** when humidity is ≥ 5 %RH above the lowest value of the last 5 min, or ≥ 95 %RH,
+   on 3 consecutive readings (and battery ≥ 3.40 V, not in cooldown). That lowest value = "start humidity".
 6. **While running**, the ESP stays awake with WiFi off and checks every 10 s. It stops when:
    - humidity ≤ start humidity + 10 %RH, capped at 75 %RH (after at least 5 min), or
    - 45 min elapsed, or
@@ -157,8 +160,8 @@ WiFi is never used: it's turned off at boot, and every wake from deep sleep keep
    - battery < 3.00 V for 3 readings in a row (the cell sags under the fan's load).
 7. **Cooldown**: no restart for 10 min after a normal stop, or 30 min after a timeout.
 8. **Light switched off during a run**: the fan keeps going until humidity is down, for at most 10 more min.
-9. **Built-in LED (D4)**: solid while the fan runs, blinking if the battery gets low during the run (< 3.20 V under load),
-   short flash on every wake-up while the battery is below 3.40 V.
+9. **LED (D7)**: fan running: solid, slow blink if the light is off, fast blink if the battery is low.
+   Fan off and light on: 2 flashes = cooldown, 3 = battery low, 1 long = battery too low, 5 fast = sensor error.
 
 All values are constants at the top of `main.cpp`.
 

@@ -18,6 +18,7 @@ it powers a 12 V fan through a boost converter. When the humidity has come back 
 | Wemos D1 mini (ESP8266) | Controller, deep sleep between checks |
 | DHT22 / AM2302 | Humidity sensor (D2) |
 | LDR (GL5528) + 100 kΩ | Light detector (powered from D6, read on D5) |
+| LED + 470 Ω | Status LED (D7): fan state, cooldown, battery, sensor error |
 | 2N2222 + NDP6020P P-MOSFET | Fan switch (driven from D1) |
 | MT3608 / XL6009 boost | Battery voltage → 12 V for the fan |
 | JMC 0925-12LMB | 12 V 0.15 A fan |
@@ -65,20 +66,24 @@ about **5 minutes**. The fan starts when **all** of these are true:
    reading is the "baseline", the humidity before the shower started), **or** it is **95 %RH or more**
    (room nearly saturated). The second rule only covers a room so humid that there is no room left for a 5 %RH rise.
    Don't lower it to the room's normal humidity: the fan would start every time the light is switched on.
-3. The fan is not in a cooldown period (see below).
-4. The battery is at **3.40 V** or more.
+3. Rule 2 holds on **3 readings in a row** (~1 min). A single spike or glitch doesn't start the fan: a reading
+   that doesn't meet the rule resets the count.
+4. The fan is not in a cooldown period (see below).
+5. The battery is at **3.40 V** or more.
 
 Notes:
 
 - The DHT22 always answers with the result of its *previous* measurement. On the first wake-up with the light on,
   that value dates from the last time it was read (possibly hours ago), so the firmware reads it twice, 2 s
   apart, and drops the first value. This keeps the board awake ~2 s longer once per light-on.
-- The first reading after the light comes on only sets the baseline. A start therefore needs at least two
-  readings, i.e. the light has to be on for at least ~30 s.
+- The first reading after the light comes on only sets the baseline. A start from a rise therefore needs the
+  baseline plus 3 readings, i.e. the light has to be on for at least ~1.5 min.
+- During a cooldown or with a low battery the count keeps going: if the rule still holds when the cooldown
+  ends, the fan starts on that reading.
 - The window slides. A slow humidity change spread over more than ~5 min (weather, an open window) does not
   start the fan. A shower, which raises humidity quickly, does.
-- Switching the light off clears the history. When the light comes back on, a new baseline is built from scratch.
-- Because readings are taken every 30 s, the fan starts at most ~30 s after the rise reaches 5 %RH.
+- Switching the light off clears the history and the count. When the light comes back on, a new baseline is built from scratch.
+- Because readings are taken every 30 s, the fan starts ~1–1.5 min after the rise first reaches 5 %RH.
 
 ### 3. When the fan stops
 
@@ -115,25 +120,46 @@ The cooldown keeps counting down across deep sleeps, whether the light is on or 
 
 ### 5. Status LED
 
-The D1 mini's built-in blue LED (D4 / GPIO2) is used, so there is nothing to wire. Make sure it can be seen
-through the box.
+An external LED on D7 (through a 470 Ω resistor to GND). Mount it on the box so it can be seen from outside.
+
+The ESP8266 can't drive the LED during deep sleep. So the LED shows a continuous pattern only while the fan
+runs (the board stays awake then). When the fan is off, it can only flash a short code each time the board wakes
+up, and it does so **only when the light is on**: in the dark nobody sees it, and each code keeps the board awake
+a little longer.
+
+**Fan running** (continuous):
 
 | LED | Meaning |
 |---|---|
 | Solid | The fan is running |
-| Blinking (1 s period) | The fan is running and the battery is low under load (< **3.20 V**) |
-| Short flash every 30–60 s (every hour once empty) | Fan off and battery below **3.40 V**: the fan won't start any more, charge the battery |
-| Off | Fan off, battery OK |
+| Slow blink (1 s on, 1 s off) | The fan is running, the light is off: it stops after 10 min if the light stays off |
+| Fast blink (4 per second) | The fan is running and the battery is low under load (< **3.20 V**). Takes priority over the slow blink. |
 
-The LED is off during deep sleep: the idle flash happens while the board is awake anyway, so it costs almost nothing.
+**Fan off** (a code on each wake-up with the light on, i.e. every 30 s):
+
+| LED | Meaning |
+|---|---|
+| Off | Waiting, all OK |
+| 2 short flashes | Cooldown: the fan can't restart yet |
+| 3 short flashes | Battery low (< **3.40 V**): the fan won't start, charge soon |
+| 1 long flash (1 s) | Battery too low (< **3.20 V**): the board only wakes once an hour, so this is rarely seen. Charge now. |
+| 5 fast flashes | Humidity sensor (DHT22) read failed: check the sensor and its wiring |
+
+When several apply, the most important one is shown: sensor error, then battery too low, then battery low, then
+cooldown.
+
+Short flashes are 100 ms on, 200 ms off, so they are easy to count. A 3-flash code keeps the board awake ~0.9 s
+longer, only while the light is on, so it costs almost nothing.
 
 ### Example: a typical shower
 
 ```
 t = 0:00   Light on. RH 55 %  → baseline 55 %, sleep 30 s
 t = 0:30   RH 56 %            → rise +1, sleep 30 s
-t = 3:00   RH 61 %            → rise +6 ≥ 5  → FAN ON  (stop target: 55 + 10 = 65 %)
-t = 3:10…  RH climbs to ~85 % during the shower, then falls
+t = 3:00   RH 61 %            → rise +6 ≥ 5  (1/3)
+t = 3:30   RH 63 %            → rise +8 ≥ 5  (2/3)
+t = 4:00   RH 66 %            → rise +11 ≥ 5 (3/3) → FAN ON  (stop target: 55 + 10 = 65 %)
+t = 4:10…  RH climbs to ~85 % during the shower, then falls
 t = 15:00  Light switched off → light-off timer starts
 t = 22:40  RH 65 %            → air dry (run > 5 min)  → FAN OFF, 10 min cooldown
            (if RH had still been above 65 % at t = 25:00, the light-off rule would have stopped it then)
@@ -151,6 +177,7 @@ All thresholds are constants at the top of [src/main.cpp](src/main.cpp):
 | `RISE_WINDOW` | 10 samples | Size of the humidity window (× `SLEEP_LIGHT_S` ≈ 5 min) |
 | `RISE_TRIGGER_RH` | 5 %RH | Rise above the baseline that starts the fan |
 | `ABS_TRIGGER_RH` | 95 %RH | Humidity that starts the fan whatever the rise |
+| `START_CONFIRM_COUNT` | 3 | Readings in a row that must meet the start rule before the fan starts |
 | `STOP_MARGIN_RH` | 10 %RH | The fan stops once humidity ≤ baseline + this value… |
 | `STOP_MAX_RH` | 75 %RH | …with the stop target capped at this value |
 | `MIN_RUN_MS` | 5 min | Minimum run time before the humidity rule can stop the fan |
@@ -163,9 +190,10 @@ All thresholds are constants at the top of [src/main.cpp](src/main.cpp):
 | `BATT_CUTOFF_V` | 3.20 V | Fan off: below this voltage the board sleeps for 1 h |
 | `BATT_RUN_CUTOFF_V` | 3.00 V | Fan on: below this voltage a reading counts as low |
 | `BATT_RUN_LOW_COUNT` | 3 | Low readings in a row (one every 10 s) that stop the fan |
-| `BATT_RUN_LOW_V` | 3.20 V | Fan on: below this voltage the LED blinks |
-| `LED_BLINK_MS` | 500 ms | LED on/off time when blinking |
-| `LED_FLASH_MS` | 60 ms | Minimum length of the low-battery flash on each wake-up |
+| `BATT_RUN_LOW_V` | 3.20 V | Fan on: below this voltage the LED blinks fast |
+| `LED_SLOW_BLINK_MS` | 1000 ms | LED on/off time of the slow blink (fan on, light off) |
+| `LED_FAST_BLINK_MS` | 125 ms | LED on/off time of the fast blink (fan on, battery low) |
+| `LED_CODE_ON_MS` / `LED_CODE_OFF_MS` | 100 / 200 ms | Short flashes of the idle codes |
 
 To tune the values, watch the serial log during a shower and adjust `RISE_TRIGGER_RH` and `STOP_MARGIN_RH`.
 
