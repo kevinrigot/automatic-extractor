@@ -4,7 +4,8 @@
 // Fan starts when: light is on AND (humidity rose by RISE_TRIGGER_RH within the window
 //                  OR humidity >= ABS_TRIGGER_RH), on START_CONFIRM_COUNT consecutive readings.
 // Fan stops when:  humidity <= min(humidity before the rise + STOP_MARGIN_RH, STOP_MAX_RH) (after MIN_RUN),
-//                  or MAX_RUN elapsed, or the light has been off for DARK_STOP_MS, or battery too low
+//                  or MAX_RUN elapsed, or the light has been off for DARK_STOP_MS, or the light was switched
+//                  on then off again within SHORT_LIGHT_MS during the run (manual stop), or battery too low
 //                  (BATT_RUN_LOW_COUNT readings in a row below BATT_RUN_CUTOFF_V).
 // The ESP stays awake (WiFi off) while the fan runs: GPIOs are not held during deep sleep.
 //
@@ -49,18 +50,25 @@ constexpr uint32_t MIN_RUN_MS            = 5UL * 60 * 1000;
 constexpr uint32_t MAX_RUN_MS            = 45UL * 60 * 1000;
 constexpr uint32_t RUN_CHECK_INTERVAL_MS = 10UL * 1000;
 constexpr uint32_t DARK_STOP_MS          = 10UL * 60 * 1000; // light off this long -> fan stops
+// Light switched on then off again within this time while the fan runs -> fan stops at once.
+constexpr uint32_t SHORT_LIGHT_MS        = 2UL * 60 * 1000;
+// While the fan runs, a light change must last this long to count. Keep it above LED_SLOW_BLINK_MS:
+// if the LDR sees the status LED, its slow blink must not look like the light going on and off.
+constexpr uint32_t LIGHT_DEBOUNCE_MS     = 1500;
 constexpr uint32_t COOLDOWN_AFTER_RUN_S     = 10UL * 60; // avoids restart on the post-run rebound
 constexpr uint32_t COOLDOWN_AFTER_TIMEOUT_S = 30UL * 60;
 
+constexpr float    BATT_WARN_V      = 3.60f; // fan off: below this the LED warns (3 flashes), the fan still starts
 constexpr float    BATT_LOW_V       = 3.40f; // below: fan is not started
 constexpr float    BATT_CUTOFF_V    = 3.20f; // fan off: below this -> long sleep
 // Fan on: the cell sags ~0.1-0.3 V under the ~0.6 A load and the boost adds ADC noise,
 // so use a lower threshold and require several low readings in a row (1 reading every 10 s).
 constexpr float    BATT_RUN_CUTOFF_V  = 3.00f;
 constexpr uint8_t  BATT_RUN_LOW_COUNT = 3;
-// LED "battery low" fast blink while the fan runs: below this under load (~BATT_LOW_V at rest once
-// the sag is added). Fan off, the LED uses BATT_LOW_V / BATT_CUTOFF_V.
-constexpr float    BATT_RUN_LOW_V   = 3.20f;
+// LED "battery low" fast blink while the fan runs: below this under load (~BATT_WARN_V at rest once
+// the sag is added). Fan off, the LED uses BATT_WARN_V / BATT_CUTOFF_V.
+constexpr float    BATT_RUN_LOW_V   = 3.40f;
+static_assert(BATT_WARN_V >= BATT_LOW_V && BATT_RUN_LOW_V > BATT_RUN_CUTOFF_V, "warn before the fan is blocked or stopped");
 // Battery V = ADC/1024 * BATT_FULL_SCALE_V + BATT_OFFSET_V.
 // Starting values taken from the old ESPHome config (multiply: 6.6, offset: 0.1).
 // Calibrate: measure the battery with a multimeter and adjust these values.
@@ -85,6 +93,7 @@ constexpr uint32_t LED_LONG_MS       = 1000; // battery too low: one long flash
 constexpr uint8_t  LED_CODE_COOLDOWN = 2;
 constexpr uint8_t  LED_CODE_BATT_LOW = 3;
 constexpr uint8_t  LED_CODE_SENSOR   = 5;
+static_assert(LIGHT_DEBOUNCE_MS > LED_SLOW_BLINK_MS, "the LED slow blink could be seen as the room light");
 
 // ---------------------------------------------------------------- Logging
 #ifdef DEBUG_LOG
@@ -197,17 +206,52 @@ static float readHumidity() {
 
 static void led(bool on) { digitalWrite(PIN_LED, on ? HIGH : LOW); }
 
-// Fan running: waits ms milliseconds while showing the run state.
+// Debounced light state while the fan runs. The fan only starts with the light on.
+struct LightTracker {
+  bool     on = true;
+  bool     cameOn = false;       // the light was switched on during this run (not before it)
+  bool     changing = false;     // the raw level differs from `on`, waiting for the debounce
+  uint32_t changingSince = 0;
+  uint32_t since = 0;            // last switch on or off
+
+  // Returns true when the light has just been switched off less than SHORT_LIGHT_MS after being
+  // switched on.
+  bool update() {
+    const uint32_t now = millis();
+    if (isLightOn() == on) {
+      changing = false;
+      return false;
+    }
+    if (!changing) {
+      changing = true;
+      changingSince = now;
+    }
+    if (now - changingSince < LIGHT_DEBOUNCE_MS) return false;
+
+    const bool shortOn = on && cameOn && changingSince - since < SHORT_LIGHT_MS;
+    on = !on;
+    cameOn = on;
+    since = changingSince;
+    changing = false;
+    LOG("  light %s\n", on ? "back on" : "off");
+    return shortOn;
+  }
+};
+
+// Fan running: waits ms milliseconds while showing the run state and watching the light.
 // Battery low -> fast blink (priority), light off -> slow blink, otherwise solid.
-static void waitWithLed(uint32_t ms, bool battLow, bool dark) {
+// Returns true (without waiting further) if the light was switched on then off within SHORT_LIGHT_MS.
+static bool waitWithLed(uint32_t ms, bool battLow, LightTracker& light) {
   const uint32_t t0 = millis();
   while (millis() - t0 < ms) {
+    if (light.update()) return true;
     const uint32_t now = millis();
-    if (battLow)   led((now / LED_FAST_BLINK_MS) % 2 == 0);
-    else if (dark) led((now / LED_SLOW_BLINK_MS) % 2 == 0);
-    else           led(true);
+    if (battLow)        led((now / LED_FAST_BLINK_MS) % 2 == 0);
+    else if (!light.on) led((now / LED_SLOW_BLINK_MS) % 2 == 0);
+    else                led(true);
     delay(20);
   }
+  return false;
 }
 
 // Fan off: blinks count flashes (blocking). Only called on wake-ups with the light on.
@@ -235,13 +279,12 @@ static void ledCode(uint8_t count, uint32_t onMs, uint32_t offMs) {
 }
 
 // ---------------------------------------------------------------- Fan control
-enum class StopReason { Humidity, Timeout, Dark, LowBattery };
+enum class StopReason { Humidity, Timeout, Dark, ShortLight, LowBattery };
 
 static StopReason runFan(float startRh) {
   const float stopRh = min(startRh + STOP_MARGIN_RH, STOP_MAX_RH);
   const uint32_t t0 = millis();
-  uint32_t darkSince = 0;
-  bool dark = false;
+  LightTracker light;
   uint8_t battLowCount = 0;
   bool battLow = false;
   StopReason reason;
@@ -251,7 +294,7 @@ static StopReason runFan(float startRh) {
   LOG("Fan ON  (start %.1f%%, stop at <= %.1f%%)\n", startRh, stopRh);
 
   for (;;) {
-    waitWithLed(RUN_CHECK_INTERVAL_MS, battLow, dark);
+    if (waitWithLed(RUN_CHECK_INTERVAL_MS, battLow, light)) { reason = StopReason::ShortLight; break; }
     const uint32_t elapsed = millis() - t0;
 
     if (elapsed >= MAX_RUN_MS) { reason = StopReason::Timeout; break; }
@@ -267,14 +310,7 @@ static StopReason runFan(float startRh) {
     }
 
     // Light off continuously for DARK_STOP_MS -> stop. Light back on resets the timer.
-    if (isLightOn()) {
-      if (dark) LOG("  light back on\n");
-      dark = false;
-    } else if (!dark) {
-      dark = true;
-      darkSince = millis();
-      LOG("  light off, fan stops in %u s if it stays dark\n", DARK_STOP_MS / 1000);
-    } else if (millis() - darkSince >= DARK_STOP_MS) {
+    if (!light.on && millis() - light.since >= DARK_STOP_MS) {
       reason = StopReason::Dark;
       break;
     }
@@ -292,7 +328,8 @@ static StopReason runFan(float startRh) {
   LOG("Fan OFF (%s) after %u s\n",
       reason == StopReason::Humidity ? "humidity" :
       reason == StopReason::Timeout  ? "max runtime" :
-      reason == StopReason::Dark     ? "dark" : "low battery",
+      reason == StopReason::Dark     ? "dark" :
+      reason == StopReason::ShortLight ? "light on then off" : "low battery",
       (millis() - t0) / 1000);
   return reason;
 }
@@ -384,8 +421,8 @@ void setup() {
     }
   }
 
-  // Fan off, light on: show why it isn't running (battery low has priority over cooldown).
-  if (vbat < BATT_LOW_V)       ledCode(LED_CODE_BATT_LOW, LED_CODE_ON_MS, LED_CODE_OFF_MS);
+  // Fan off, light on: battery warning (has priority) or cooldown.
+  if (vbat < BATT_WARN_V)       ledCode(LED_CODE_BATT_LOW, LED_CODE_ON_MS, LED_CODE_OFF_MS);
   else if (state.cooldownS > 0) ledCode(LED_CODE_COOLDOWN, LED_CODE_ON_MS, LED_CODE_OFF_MS);
 
   goToSleep(SLEEP_LIGHT_S);

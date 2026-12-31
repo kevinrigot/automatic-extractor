@@ -41,7 +41,8 @@ The ESP8266 cannot hold a GPIO pin during deep sleep, so the firmware has two mo
 
 - **Idle:** wake up, take a quick measurement, go back to deep sleep. A few humidity readings are kept in RTC
   memory, which survives deep sleep.
-- **Fan running:** stay awake (WiFi still off), keep D1 HIGH, and check the sensors every 10 s.
+- **Fan running:** stay awake (WiFi still off), keep D1 HIGH, and check the sensors every 10 s
+  (the light is watched continuously).
 
 ### 1. Wake-up interval
 
@@ -93,10 +94,11 @@ While the fan runs, the firmware checks the sensors every **10 s**. It stops the
 |---|---|---|
 | **Air is dry** | Humidity ≤ the stop target, and the fan has run for at least **5 min**. The stop target is baseline + **10 %RH**, capped at **75 %RH**. | 10 min |
 | **Light off** | The light has been off **continuously for 10 min**. If the light comes back on, this timer resets. | 10 min |
+| **Light on then off** | While the fan runs, the light is switched on and then off again in **less than 2 min**. The fan stops at once. | 10 min |
 | **Maximum runtime** | The fan has run for **45 min** | **30 min** |
 | **Battery empty** | **3 readings in a row** (30 s) below **3.00 V** | None. The firmware sleeps for 1 h instead. |
 
-The fan always runs for at least 5 min, unless the light-off, maximum-runtime or battery rule stops it first.
+The fan always runs for at least 5 min, unless one of the light rules, the maximum-runtime rule or the battery rule stops it first.
 
 The cap on the stop target matters when the baseline is already high: with a 90 % baseline, baseline + 10 would
 be 100 %, and the fan would stop as soon as the 5 minutes were up. The battery rule uses a lower threshold than at
@@ -107,12 +109,17 @@ The light-off rule handles the common case: someone showers, leaves, and switche
 drying the room for up to 10 more minutes, then stops even if the humidity is still above the target. This saves
 battery.
 
+The light on-then-off rule is a way to stop the fan by hand: with the light off and the fan still running, switch
+the light on for at least 2 s, then off. A short visit to the bathroom has the same effect. Only a switch-on during the
+run counts: switching off the light that was already on when the fan started begins the normal 10 min timer.
+Changes shorter than 1.5 s are ignored, so that flicker or the status LED's slow blink can't stop the fan.
+
 ### 4. Cooldown
 
 After the fan stops, the humidity history is cleared and the fan cannot start again during a cooldown period.
 This prevents a restart from the humidity "rebound" that often follows a run.
 
-- **10 min** after a normal stop (air dry or light off).
+- **10 min** after a normal stop (air dry, light off, or light on then off).
 - **30 min** after the 45-minute maximum. If the humidity never came down, running again straight away would
   only drain the battery.
 
@@ -133,7 +140,7 @@ a little longer.
 |---|---|
 | Solid | The fan is running |
 | Slow blink (1 s on, 1 s off) | The fan is running, the light is off: it stops after 10 min if the light stays off |
-| Fast blink (4 per second) | The fan is running and the battery is low under load (< **3.20 V**). Takes priority over the slow blink. |
+| Fast blink (4 per second) | The fan is running and the battery is low under load (< **3.40 V**). Takes priority over the slow blink. |
 
 **Fan off** (a code on each wake-up with the light on, i.e. every 30 s):
 
@@ -141,7 +148,7 @@ a little longer.
 |---|---|
 | Off | Waiting, all OK |
 | 2 short flashes | Cooldown: the fan can't restart yet |
-| 3 short flashes | Battery low (< **3.40 V**): the fan won't start, charge soon |
+| 3 short flashes | Battery low (< **3.60 V**): charge soon. The fan still starts down to **3.40 V**; below that it won't. |
 | 1 long flash (1 s) | Battery too low (< **3.20 V**): the board only wakes once an hour, so this is rarely seen. Charge now. |
 | 5 fast flashes | Humidity sensor (DHT22) read failed: check the sensor and its wiring |
 
@@ -184,13 +191,16 @@ All thresholds are constants at the top of [src/main.cpp](src/main.cpp):
 | `MAX_RUN_MS` | 45 min | Maximum run time |
 | `RUN_CHECK_INTERVAL_MS` | 10 s | Sensor check interval while the fan runs |
 | `DARK_STOP_MS` | 10 min | How long the light must stay off to stop the fan |
+| `SHORT_LIGHT_MS` | 2 min | Light switched on then off within this time during a run: the fan stops |
+| `LIGHT_DEBOUNCE_MS` | 1.5 s | How long a light change must last to count during a run (keep it above `LED_SLOW_BLINK_MS`) |
 | `COOLDOWN_AFTER_RUN_S` | 10 min | Cooldown after a normal stop |
 | `COOLDOWN_AFTER_TIMEOUT_S` | 30 min | Cooldown after the maximum run time |
+| `BATT_WARN_V` | 3.60 V | Fan off: below this voltage the LED gives the battery-low code (3 flashes) |
 | `BATT_LOW_V` | 3.40 V | Below this voltage the fan is not started |
 | `BATT_CUTOFF_V` | 3.20 V | Fan off: below this voltage the board sleeps for 1 h |
 | `BATT_RUN_CUTOFF_V` | 3.00 V | Fan on: below this voltage a reading counts as low |
 | `BATT_RUN_LOW_COUNT` | 3 | Low readings in a row (one every 10 s) that stop the fan |
-| `BATT_RUN_LOW_V` | 3.20 V | Fan on: below this voltage the LED blinks fast |
+| `BATT_RUN_LOW_V` | 3.40 V | Fan on: below this voltage the LED blinks fast |
 | `LED_SLOW_BLINK_MS` | 1000 ms | LED on/off time of the slow blink (fan on, light off) |
 | `LED_FAST_BLINK_MS` | 125 ms | LED on/off time of the fast blink (fan on, battery low) |
 | `LED_CODE_ON_MS` / `LED_CODE_OFF_MS` | 100 / 200 ms | Short flashes of the idle codes |

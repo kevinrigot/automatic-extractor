@@ -157,6 +157,7 @@ WiFi is never used: it's turned off at boot, and every wake from deep sleep keep
    - humidity ≤ start humidity + 10 %RH, capped at 75 %RH (after at least 5 min), or
    - 45 min elapsed, or
    - the light has been off for 10 min, or
+   - the light was switched on then off again in less than 2 min during the run, or
    - battery < 3.00 V for 3 readings in a row (the cell sags under the fan's load).
 7. **Cooldown**: no restart for 10 min after a normal stop, or 30 min after a timeout.
 8. **Light switched off during a run**: the fan keeps going until humidity is down, for at most 10 more min.
